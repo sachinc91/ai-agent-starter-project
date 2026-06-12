@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
@@ -26,18 +27,13 @@ public class ChatController {
     @GetMapping
     public String chat(@RequestParam(required = false, defaultValue = "Hello") String message) {
         log.info(">>> User message: {}", message);
-        StringBuilder full = new StringBuilder();
-        chatClient.prompt()
+        long start = System.currentTimeMillis();
+        String response = chatClient.prompt()
                 .user(message)
-                .stream()
-                .content()
-                .doOnNext(chunk -> {
-                    log.debug("Ollama chunk: {}", chunk);
-                    full.append(chunk);
-                })
-                .blockLast();
-        log.info("<<< Full response: {}", full);
-        return full.toString();
+                .call()
+                .content();
+        log.info("<<< Full response ready in {} ms", System.currentTimeMillis() - start);
+        return response;
     }
 
     /**
@@ -48,18 +44,13 @@ public class ChatController {
     @PostMapping
     public ChatResponse chatPost(@RequestBody ChatRequest request) {
         log.info(">>> User message: {}", request.message());
-        StringBuilder full = new StringBuilder();
-        chatClient.prompt()
+        long start = System.currentTimeMillis();
+        String response = chatClient.prompt()
                 .user(request.message())
-                .stream()
-                .content()
-                .doOnNext(chunk -> {
-                    log.debug("Ollama chunk: {}", chunk);
-                    full.append(chunk);
-                })
-                .blockLast();
-        log.info("<<< Full response: {}", full);
-        return new ChatResponse(full.toString());
+                .call()
+                .content();
+        log.info("<<< Full response ready in {} ms", System.currentTimeMillis() - start);
+        return new ChatResponse(response);
     }
 
     /**
@@ -67,14 +58,22 @@ public class ChatController {
      * GET /api/chat/stream?message=Hello
      */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> stream(@RequestParam(required = false, defaultValue = "Hello") String message) {
+    public Flux<ServerSentEvent<StreamChunk>> stream(@RequestParam(required = false, defaultValue = "Hello") String message) {
         log.info(">>> [SSE] User message: {}", message);
-        return chatClient.prompt()
+        long start = System.currentTimeMillis();
+        Flux<ServerSentEvent<StreamChunk>> chunks = chatClient.prompt()
                 .user(message)
                 .stream()
                 .content()
-                .doOnNext(chunk -> log.debug("Ollama stream chunk: {}", chunk))
-                .doOnComplete(() -> log.info("<<< [SSE] Stream complete"));
+                .map(chunk -> ServerSentEvent.builder(new StreamChunk(chunk)).build());
+
+        // Send an explicit completion event so the browser can finalize cleanly.
+        return chunks.concatWith(Flux.just(
+                ServerSentEvent.<StreamChunk>builder()
+                        .event("complete")
+                        .data(new StreamChunk(""))
+                        .build()
+        )).doOnComplete(() -> log.info("<<< [SSE] Stream complete in {} ms", System.currentTimeMillis() - start));
     }
 
     // ---- Record-based DTOs ----
@@ -82,5 +81,7 @@ public class ChatController {
     public record ChatRequest(String message) {}
 
     public record ChatResponse(String response) {}
+
+    public record StreamChunk(String chunk) {}
 }
 

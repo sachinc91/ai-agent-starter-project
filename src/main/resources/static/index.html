@@ -7,6 +7,7 @@
 
   <!-- Markdown & syntax highlighting (no build step needed) -->
   <script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <link  rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css" />
   <script src="https://cdn.jsdelivr.net/npm/highlight.js@11/lib/highlight.min.js"></script>
 
@@ -155,6 +156,7 @@
     }
     /* plain user messages stay as-is */
     .message-content.user-text { white-space: pre-wrap; }
+    .message-content.streaming-plain { white-space: pre-wrap; }
 
     /* markdown styles */
     .message-content h1,
@@ -176,7 +178,13 @@
 
     .message-content ul,
     .message-content ol { margin: 8px 0 8px 24px; }
+    .message-content ul ul,
+    .message-content ol ol,
+    .message-content ul ol,
+    .message-content ol ul { margin-top: 4px; margin-bottom: 4px; }
     .message-content li { margin: 3px 0; }
+
+    .message-content li > p { margin: 4px 0; }
 
     .message-content blockquote {
       border-left: 3px solid var(--accent);
@@ -206,6 +214,7 @@
       font-family: var(--mono);
       font-size: 13px;
       color: #e4c8a0;
+      white-space: break-spaces;
     }
 
     /* fenced code blocks */
@@ -256,6 +265,17 @@
       width: 100%;
       margin: 12px 0;
       font-size: 14px;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      margin: 12px 0;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .table-wrap table {
+      margin: 0;
+      min-width: 520px;
+      border: none;
     }
     .message-content th,
     .message-content td {
@@ -452,10 +472,23 @@
   const STREAM_URL = `${BASE}/api/chat/stream`;
 
   // ── marked.js setup ─────────────────────────────────────
-  marked.setOptions({ breaks: true, gfm: true });
+  marked.setOptions({ breaks: true, gfm: true, mangle: false, headerIds: false });
 
   // Custom renderer — wraps fenced code blocks in a styled header+copy-btn wrapper
   const renderer = new marked.Renderer();
+  renderer.link = function({ href, title, tokens }) {
+    const text = this.parser.parseInline(tokens || []);
+    const safeHref = href || '#';
+    const safeTitle = title ? ` title="${title}"` : '';
+    return `<a href="${safeHref}"${safeTitle} target="_blank" rel="noopener noreferrer">${text}</a>`;
+  };
+
+  renderer.table = function(token) {
+    const header = this.parser.parse(token.header);
+    const body = this.parser.parse(token.rows);
+    return `<div class="table-wrap"><table><thead>${header}</thead><tbody>${body}</tbody></table></div>`;
+  };
+
   renderer.code = function(code, lang) {
     const language  = (lang || '').trim();
     const validLang = language && hljs.getLanguage(language) ? language : 'plaintext';
@@ -480,6 +513,14 @@
   };
   marked.use({ renderer });
 
+  function renderMarkdown(mdText) {
+    const unsafeHtml = marked.parse(mdText || '');
+    return DOMPurify.sanitize(unsafeHtml, {
+      USE_PROFILES: { html: true },
+      ALLOWED_ATTR: ['class', 'id', 'href', 'title', 'target', 'rel']
+    });
+  }
+
   // ── State ────────────────────────────────────────────────
   let isStreaming    = false;
   let activeSource   = null;
@@ -501,11 +542,16 @@
 
   function copyToClipboard(text, btn, label = 'Copy') {
     navigator.clipboard.writeText(text).then(() => {
+      const labelNode = btn.querySelector('.btn-label');
       btn.classList.add('copied');
-      btn.innerHTML = btn.innerHTML.replace(/Copy.*/, 'Copied!');
+      if (labelNode) {
+        labelNode.textContent = 'Copied!';
+      }
       setTimeout(() => {
         btn.classList.remove('copied');
-        btn.innerHTML = btn.innerHTML.replace(/Copied!/, label);
+        if (labelNode) {
+          labelNode.textContent = label;
+        }
       }, 1800);
     });
   }
@@ -605,7 +651,7 @@
     const content = document.createElement('div');
     content.className = 'message-content' + (role === 'user' ? ' user-text' : '');
     if (role === 'ai') {
-      content.innerHTML = marked.parse(text || '');
+      content.innerHTML = renderMarkdown(text);
     } else {
       content.textContent = text;
     }
@@ -617,7 +663,7 @@
     copyBtn.className = 'msg-action-btn';
     copyBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
       <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/>
-    </svg> Copy`;
+    </svg> <span class="btn-label">Copy</span>`;
     copyBtn.onclick = () => copyToClipboard(text, copyBtn, 'Copy');
     actions.appendChild(copyBtn);
 
@@ -673,20 +719,22 @@
     function update(chunk) {
       rawText += chunk;
       if (!dotsRemoved) { content.innerHTML = ''; dotsRemoved = true; }
-      // Render markdown progressively; add streaming cursor
+      // Keep streaming fast by avoiding full markdown/highlight re-render per token.
       content.classList.add('streaming-cursor');
-      content.innerHTML = marked.parse(rawText);
+      content.classList.add('streaming-plain');
+      content.textContent = rawText;
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
     function finish(finalText, error) {
       content.classList.remove('streaming-cursor');
+      content.classList.remove('streaming-plain');
       if (error) {
         content.innerHTML = '<span style="color:#f87171">⚠️ Could not reach the AI. Make sure Ollama is running.</span>';
         return;
       }
       // Final clean render
-      content.innerHTML = marked.parse(finalText || rawText);
+      content.innerHTML = renderMarkdown(finalText || rawText);
 
       // Add action row
       const actions = document.createElement('div');
@@ -695,7 +743,7 @@
       copyBtn.className = 'msg-action-btn';
       copyBtn.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
         <path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/>
-      </svg> Copy`;
+      </svg> <span class="btn-label">Copy</span>`;
       copyBtn.onclick = () => copyToClipboard(finalText || rawText, copyBtn, 'Copy');
       actions.appendChild(copyBtn);
       body.appendChild(actions);
@@ -737,7 +785,19 @@
     const evtSource = new EventSource(url);
     activeSource = evtSource;
 
-    evtSource.onmessage = e => bubble.update(e.data);
+    evtSource.onmessage = e => {
+      let chunk = e.data;
+      // Backend sends JSON SSE payloads to preserve leading whitespace tokens.
+      try {
+        const parsed = JSON.parse(e.data);
+        if (parsed && typeof parsed.chunk === 'string') {
+          chunk = parsed.chunk;
+        }
+      } catch (_) {
+        // Backward compatibility for plain text SSE payloads.
+      }
+      bubble.update(chunk);
+    };
 
     function finishStream(error) {
       if (activeSource === evtSource) activeSource = null;
